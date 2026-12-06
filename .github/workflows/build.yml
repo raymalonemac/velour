@@ -1,0 +1,99 @@
+name: Build Velour (macOS + Windows installers)
+
+permissions:
+  contents: write
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: DSP tests
+        run: cmake --build build --target velour_tests -j4 && ./build/velour_tests
+
+      - name: Build
+        run: cmake --build build --config Release --target Velour_AU Velour_VST3 -j4
+
+      - name: Verify universal binaries
+        run: |
+          lipo -info build/Velour_artefacts/Release/AU/Velour.component/Contents/MacOS/Velour
+          lipo -info build/Velour_artefacts/Release/VST3/Velour.vst3/Contents/MacOS/Velour
+
+      - name: Ad-hoc sign
+        run: |
+          codesign --force --deep -s - build/Velour_artefacts/Release/AU/Velour.component
+          codesign --force --deep -s - build/Velour_artefacts/Release/VST3/Velour.vst3
+
+      - name: Build installer (.pkg)
+        run: |
+          ROOT=pkgroot/Library/Audio/Plug-Ins
+          mkdir -p "$ROOT/Components" "$ROOT/VST3" out
+          cp -R build/Velour_artefacts/Release/AU/Velour.component "$ROOT/Components/"
+          cp -R build/Velour_artefacts/Release/VST3/Velour.vst3 "$ROOT/VST3/"
+          # keep the installer from "relocating" into an old copy elsewhere on disk
+          pkgbuild --analyze --root pkgroot components.plist
+          for i in 0 1; do plutil -replace $i.BundleIsRelocatable -bool NO components.plist || true; done
+          pkgbuild --root pkgroot --component-plist components.plist \
+            --identifier com.raymalonemac.velour --version "1.0.${{ github.run_number }}" \
+            --install-location / out/Velour-macOS.pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Velour-macOS
+          path: out/Velour-macOS.pkg
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --target Velour_VST3 --parallel 4
+
+      - name: Build installer (.exe)
+        shell: pwsh
+        env:
+          VELOUR_VERSION: 1.0.${{ github.run_number }}
+        run: |
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\Velour.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Velour-Windows
+          path: out/Velour-Windows-Setup.exe
+
+  release:
+    # New numbered release marked "latest" on every push to main, so these links always work:
+    #   https://github.com/raymalonemac/Velour/releases/latest/download/Velour-macOS.pkg
+    #   https://github.com/raymalonemac/Velour/releases/latest/download/Velour-Windows-Setup.exe
+    needs: [macos, windows]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          gh release create "$TAG" out/Velour-macOS.pkg out/Velour-Windows-Setup.exe \
+            --target "${{ github.sha }}" --latest \
+            --title "Velour $TAG" \
+            --notes "macOS: installer for AU + VST3 (Apple Silicon and Intel). Windows: 64-bit VST3 installer."
